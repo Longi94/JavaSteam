@@ -101,6 +101,10 @@ class DepotDownloader @JvmOverloads constructor(
 
         private const val MAX_DOWNLOAD_ATTEMPTS: Int = 10
 
+        // How often one chunk is downloaded in total when its data keeps failing to decrypt,
+        // decompress or pass the checksum.
+        private const val MAX_CHUNK_PROCESS_ATTEMPTS: Int = 5
+
         private fun retryDelayMillis(failures: Int): Long = (500L * failures).coerceAtMost(5_000L)
 
         private fun fraction(done: Long, total: Long): Float = if (total <= 0L) 1f else done.toFloat() / total
@@ -165,8 +169,8 @@ class DepotDownloader @JvmOverloads constructor(
     // The downloaded and the decompressed bytes of every chunk live in arrays rented from here.
     // Lazy because a detected LAN cache raises maxDownloads before the first chunk is downloaded.
     //
-    // The idle cap is one array per array a stage can hold at once: one per download, two per
-    // decompress (input and output), one per file write. The chunks buffered between the stages
+    // The idle cap is a byte budget, one full-size array per array a stage can hold at once: one per
+    // download, two per decompress (input and output), one per file write. The chunks buffered between the stages
     // are left out on purpose: while a download runs they are in use, not idle, and reuse works
     // without slots for them. Counting them would only let ~150 MB sit idle after a burst.
     private val bufferPool: ChunkBufferPool by lazy {
@@ -193,7 +197,34 @@ class DepotDownloader @JvmOverloads constructor(
         private val error = AtomicReference<Throwable?>(null)
         private val failure = CompletableDeferred<Nothing>()
 
+        // Every file of this item that chunks are written to, see [closeFiles].
+        private val files = ConcurrentLinkedQueue<FileStreamData>()
+
         val isFailed: Boolean get() = error.get() != null
+
+        fun track(file: FileStreamData) {
+            files.add(file)
+        }
+
+        /**
+         * Closes the file handles a failed item left open: its remaining chunks are dropped, so the
+         * files they belong to never reach their last chunk, which is what normally closes them.
+         * Only call this after [fail], and once no more files are being added.
+         */
+        suspend fun closeFiles() = withContext(NonCancellable) {
+            files.forEach { file ->
+                // Under the lock, so a chunk that is being written right now finishes first.
+                // Writers check [isFailed] under the same lock and do not reopen the file.
+                file.fileLock.withLock {
+                    try {
+                        file.fileHandle?.close()
+                    } catch (_: IOException) {
+                    }
+                    file.fileHandle = null
+                }
+            }
+            files.clear()
+        }
 
         fun fail(cause: Throwable) {
             if (error.compareAndSet(null, cause)) {
@@ -248,6 +279,7 @@ class DepotDownloader @JvmOverloads constructor(
     @Suppress("ArrayInDataClass")
     private data class DecompressItem(
         val tracker: DepotChunkTracker,
+        val depotFilesData: DepotFilesData,
         val depot: DepotDownloadInfo,
         val depotDownloadCounter: DepotDownloadCounter,
         val downloadCounter: GlobalDownloadCounter,
@@ -328,7 +360,7 @@ class DepotDownloader @JvmOverloads constructor(
         }
         .flatMapMerge(concurrency = maxDecompress) { item ->
             flow {
-                val decompressed = runChunkStage(item.tracker, "decompressing") { processFileDecompress(item) }
+                val decompressed = runChunkStage(item.tracker, "decompressing") { processFileDecompressWithRetry(item) }
                 if (decompressed != null) emit(decompressed)
             }.flowOn(Dispatchers.Default)
         }
@@ -1035,6 +1067,7 @@ class DepotDownloader @JvmOverloads constructor(
         } catch (e: Throwable) {
             // Drops the chunks of this item that are still in the pipeline.
             session.fail(e)
+            session.closeFiles()
             throw e
         }
 
@@ -1154,9 +1187,12 @@ class DepotDownloader @JvmOverloads constructor(
                         cdnClientPool!!.returnConnection(connection)
                     } catch (e: SteamKitWebRequestException) {
                         // If the CDN returned 403, attempt to get a cdn auth if we didn't yet
-                        if (e.statusCode == 403 && !steam3!!.cdnAuthTokens.containsKey(depot.depotId to connection!!.host)) {
+                        // Retried without counting a failure only if a token was obtained: the next
+                        // 403 from this server then finds the token and falls through to the abort below.
+                        if (e.statusCode == 403 &&
+                            !steam3!!.cdnAuthTokens.containsKey(depot.depotId to connection!!.host) &&
                             steam3!!.requestCDNAuthToken(depot.appId, depot.depotId, connection)
-
+                        ) {
                             cdnClientPool!!.returnConnection(connection)
 
                             continue
@@ -1520,6 +1556,7 @@ class DepotDownloader @JvmOverloads constructor(
             fileLock = Mutex(),
             chunksToDownload = AtomicInteger(neededChunks!!.size)
         )
+        tracker.session.track(fileStreamData)
 
         neededChunks!!.forEach { chunk ->
             // Stop feeding the pipeline once the download has failed.
@@ -1559,7 +1596,10 @@ class DepotDownloader @JvmOverloads constructor(
         var downloaded = 0
         // Given back by processFileDecompress. If this chunk fails or is dropped before that,
         // the array is simply left to the garbage collector.
-        val chunkBuffer = bufferPool.rent(chunk.compressedLength)
+        // A manifest without a compressed length leaves the size to the response, so take the largest.
+        val chunkBuffer = bufferPool.rent(
+            if (chunk.compressedLength > 0) chunk.compressedLength else ChunkBufferPool.BUFFER_SIZE
+        )
 
         var failures = 0
         var lastError: Throwable? = null
@@ -1609,15 +1649,16 @@ class DepotDownloader @JvmOverloads constructor(
                 break
             } catch (e: SteamKitWebRequestException) {
                 // If the CDN returned 403, attempt to get a cdn auth if we didn't yet,
-                // if auth task already exists, make sure it didn't complete yet, so that it gets awaited above
+                // if auth task already exists, make sure it didn't complete yet, so that it gets awaited above.
+                // Retried without counting a failure only if a token was obtained or is on its way:
+                // a refused or failed token request falls through to the abort below.
                 if (e.statusCode == 403 &&
                     (
                         !steam3!!.cdnAuthTokens.containsKey(depot.depotId to connection!!.host) ||
                             steam3!!.cdnAuthTokens[depot.depotId to connection.host]?.isCompleted == false
-                        )
-                ) {
+                        ) &&
                     steam3!!.requestCDNAuthToken(depot.appId, depot.depotId, connection)
-
+                ) {
                     cdnClientPool!!.returnConnection(connection)
 
                     continue
@@ -1665,6 +1706,7 @@ class DepotDownloader @JvmOverloads constructor(
         // Return the decompress item for the next stage in the pipeline
         return@withContext DecompressItem(
             tracker = tracker,
+            depotFilesData = depotFilesData,
             depot = depot,
             depotDownloadCounter = depotDownloadCounter,
             downloadCounter = downloadCounter,
@@ -1715,8 +1757,18 @@ class DepotDownloader @JvmOverloads constructor(
         listeners.remove(listener)
     }
 
+    /**
+     * Calls [action] on every listener. A listener that throws is logged and skipped: a bug in
+     * app code must not fail the download or keep the other listeners from being notified.
+     */
     private fun notifyListeners(action: (IDownloadListener) -> Unit) {
-        listeners.forEach { action(it) }
+        listeners.forEach { listener ->
+            try {
+                action(listener)
+            } catch (e: Exception) {
+                log.error("Download listener threw: ${e.message}", e)
+            }
+        }
     }
 
     // endregion
@@ -1870,6 +1922,51 @@ class DepotDownloader @JvmOverloads constructor(
         }
     }
 
+    /**
+     * Decrypts and decompresses a chunk. Data that fails to decrypt, decompress or pass the checksum
+     * is what a bad response from one CDN server, proxy or LAN cache looks like, so the chunk is
+     * downloaded again, up to [MAX_CHUNK_PROCESS_ATTEMPTS] downloads in total, before the item fails.
+     *
+     * The download runs right here instead of going back through [networkChunkChannel]: a stage
+     * that feeds the bounded channel it is fed from can deadlock the pipeline when it is full.
+     */
+    private suspend fun processFileDecompressWithRetry(first: DecompressItem): FileWriteItem {
+        var item = first
+        var attempts = 1
+
+        while (true) {
+            try {
+                return processFileDecompress(item)
+            } catch (e: Exception) {
+                // Errors (e.g. a missing zstd/xz dependency) are not caught: a new download cannot fix them.
+                if (e is CancellationException) throw e
+
+                val chunkID = item.chunk.chunkID?.let(Strings::toHex)
+
+                if (attempts >= MAX_CHUNK_PROCESS_ATTEMPTS) {
+                    throw DepotDownloaderException(
+                        "Failed to process chunk $chunkID for depot ${item.depot.depotId} after $attempts downloads",
+                        e
+                    )
+                }
+                attempts++
+
+                // First line only: DepotChunk.process puts a whole stack trace into its message.
+                val reason = e.message?.lineSequence()?.firstOrNull()
+                log.error("Chunk $chunkID for depot ${item.depot.depotId} is corrupt ($reason), downloading it again")
+
+                item = downloadSteam3DepotFileChunk(
+                    tracker = item.tracker,
+                    downloadCounter = item.downloadCounter,
+                    depotFilesData = item.depotFilesData,
+                    file = item.file,
+                    fileStreamData = item.fileStreamData,
+                    chunk = item.chunk,
+                )
+            }
+        }
+    }
+
     private suspend fun processFileDecompress(item: DecompressItem): FileWriteItem = withContext(Dispatchers.Default) {
         // Throw the cancellation exception if requested so that this task is marked failed
         ensureActive()
@@ -1878,11 +1975,14 @@ class DepotDownloader @JvmOverloads constructor(
         val chunk = item.chunk
         val chunkBuffer = item.chunkBuffer
 
-        // Given back by processFileWrites; left to the garbage collector if the chunk fails before that.
+        // Given back by processFileWrites, or right here if the chunk cannot be processed.
         val decompressedBuffer = bufferPool.rent(chunk.uncompressedLength)
 
         val written = try {
             DepotChunk.process(chunk, chunkBuffer, item.downloaded, decompressedBuffer, depot.depotKey)
+        } catch (e: Throwable) {
+            bufferPool.giveBack(decompressedBuffer)
+            throw e
         } finally {
             // Nothing reads the downloaded bytes after this point.
             bufferPool.giveBack(chunkBuffer)
@@ -1915,8 +2015,10 @@ class DepotDownloader @JvmOverloads constructor(
         val decompressedBuffer = item.decompressedBuffer
 
         try {
-            try {
-                fileStreamData.fileLock.lock()
+            fileStreamData.fileLock.withLock {
+                // The item failed while this chunk was on its way here. Its file handles are
+                // closed under this lock, so the file must not be opened again.
+                item.tracker.session.throwIfFailed()
 
                 if (fileStreamData.fileHandle == null) {
                     val fileFinalPath = depot.installDir / file.fileName
@@ -1924,8 +2026,6 @@ class DepotDownloader @JvmOverloads constructor(
                 }
 
                 fileStreamData.fileHandle!!.write(chunk.offset, decompressedBuffer, 0, written)
-            } finally {
-                fileStreamData.fileLock.unlock()
             }
         } finally {
             // The write was the last reader of the array; everything below uses lengths only.
