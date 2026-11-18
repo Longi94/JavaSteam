@@ -110,16 +110,10 @@ class ProtoParser(private val outputDir: File, private val protoRoot: File) {
 
     /**
      * Transforms the .proto file into an import statement.
-     * Also handle edge cases if they are discovered.
      *
      * Example: steammessages_contentsystem.steamclient.proto to SteammessagesContentsystemSteamclient
      */
     private fun transformProtoFileName(protoFileName: String): String {
-        // Edge cases
-        if (protoFileName == "steammessages_remoteclient_service.steamclient.proto") {
-            return "SteammessagesRemoteclientServiceMessages"
-        }
-
         return protoFileName
             .removeSuffix(".proto")
             .split("[._]".toRegex())
@@ -133,7 +127,6 @@ class ProtoParser(private val outputDir: File, private val protoRoot: File) {
                 }
             }
     }
-
 
     /**
      * Build the [Service] to a class with all known RPC methods.
