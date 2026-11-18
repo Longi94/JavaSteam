@@ -19,6 +19,7 @@ import `in`.dragonbra.javasteam.types.PublishedFileID
 import `in`.dragonbra.javasteam.types.UGCHandle
 import `in`.dragonbra.javasteam.util.log.LogManager
 import `in`.dragonbra.javasteam.util.log.Logger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -262,33 +263,62 @@ class Steam3Session(
         return@withContext requestCode
     }
 
-    suspend fun requestCDNAuthToken(appId: Int, depotId: Int, server: Server) = withContext(Dispatchers.IO) {
+    /**
+     * Requests a CDN auth token for [server] and publishes it through [cdnAuthTokens].
+     *
+     * @return true if a token is available or another caller's request for it is still pending, so
+     * retrying the download is worthwhile. false if no token could be obtained. A failed request
+     * is removed from [cdnAuthTokens] again, and everyone awaiting it is woken with the error.
+     */
+    suspend fun requestCDNAuthToken(appId: Int, depotId: Int, server: Server): Boolean = withContext(Dispatchers.IO) {
         val cdnKey = depotId to server.host!!
 
         if (cdnAuthTokens.containsKey(cdnKey)) {
             logger?.debug("requestCDNAuthToken already has $cdnKey")
-            return@withContext
+            return@withContext true
+        }
+
+        if (isAborted) {
+            logger?.debug("requestCDNAuthToken is aborting")
+            return@withContext false
         }
 
         val completion = CompletableDeferred<CDNAuthToken>()
 
-        if (isAborted || cdnAuthTokens.putIfAbsent(cdnKey, completion) != null) {
-            logger?.debug("requestCDNAuthToken is aborting or unable to map $cdnKey")
-            return@withContext
+        if (cdnAuthTokens.putIfAbsent(cdnKey, completion) != null) {
+            logger?.debug("requestCDNAuthToken already has $cdnKey")
+            return@withContext true
         }
 
         logger?.debug("Requesting CDN auth token for ${server.host}")
 
-        val cdnAuth = steamContent!!.getCDNAuthToken(appId, depotId, server.host!!, this).await()
+        // From here on the deferred must always be completed: downloads await it without a timeout.
+        val cdnAuth = try {
+            steamContent!!.getCDNAuthToken(appId, depotId, server.host!!, this).await()
+        } catch (e: Exception) {
+            cdnAuthTokens.remove(cdnKey, completion)
+            completion.completeExceptionally(IllegalStateException("CDN auth token request for ${server.host} failed", e))
+
+            // A real cancellation stops here; a timeout reported as one is a failed request.
+            if (e is CancellationException) ensureActive()
+
+            log.error("requestCDNAuthToken failed: ${e.message}")
+            return@withContext false
+        }
 
         logger?.debug("Got CDN auth token for ${server.host} result: ${cdnAuth.result} (expires ${cdnAuth.expiration})")
 
         if (cdnAuth.result != EResult.OK) {
             log.error("requestCDNAuthToken result was ${cdnAuth.result}")
-            return@withContext
+            cdnAuthTokens.remove(cdnKey, completion)
+            completion.completeExceptionally(
+                IllegalStateException("CDN auth token request for ${server.host} was refused: ${cdnAuth.result}")
+            )
+            return@withContext false
         }
 
         completion.complete(cdnAuth)
+        return@withContext true
     }
 
     suspend fun checkAppBetaPassword(appId: Int, password: String) {
