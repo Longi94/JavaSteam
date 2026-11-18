@@ -336,6 +336,10 @@ public class SteamFriendsTest extends HandlerTestBase<SteamFriends> {
     }
 
     private static IPacketMsg personaStatePacket(SteamID friendId, EnumSet<EClientPersonaStateFlag> flags, Integer personaState) {
+        return personaStatePacket(friendId, flags, personaState, null);
+    }
+
+    private static IPacketMsg personaStatePacket(SteamID friendId, EnumSet<EClientPersonaStateFlag> flags, Integer personaState, Integer appId) {
         ClientMsgProtobuf<CMsgClientPersonaState.Builder> msg =
                 new ClientMsgProtobuf<>(CMsgClientPersonaState.class, EMsg.ClientPersonaState);
 
@@ -347,9 +351,57 @@ public class SteamFriendsTest extends HandlerTestBase<SteamFriends> {
         if (personaState != null) {
             friend.setPersonaState(personaState);
         }
+        if (appId != null) {
+            friend.setGamePlayedAppId(appId)
+                    .setGameid(appId)
+                    .setGameName("testgame");
+        }
         msg.getBody().addFriends(friend);
 
         return CMClient.getPacketMsg(msg.serialize());
+    }
+
+    private static final EnumSet<EClientPersonaStateFlag> PRESENCE_AND_GAME_FLAGS = EnumSet.of(
+            EClientPersonaStateFlag.Status,
+            EClientPersonaStateFlag.PlayerName,
+            EClientPersonaStateFlag.Presence,
+            EClientPersonaStateFlag.GameDataBlob
+    );
+
+    @Test
+    public void presenceUpdateWithoutGameFieldsClearsCachedGame() {
+        SteamID friendId = new SteamID(76561197960287930L);
+
+        handler.handleMsg(personaStatePacket(friendId, PRESENCE_AND_GAME_FLAGS, EPersonaState.Online.code(), 440));
+        verifyCallback();
+
+        assertEquals(440, handler.getFriendGamePlayed(friendId).getAppID());
+        assertEquals("testgame", handler.getFriendGamePlayedName(friendId));
+
+        // A genuine presence update (persona_state present) after the friend quit the game,
+        // with the game fields left out instead of sent as 0.
+        handler.handleMsg(personaStatePacket(friendId, PRESENCE_AND_GAME_FLAGS, EPersonaState.Online.code()));
+        verifyCallback();
+
+        assertEquals(0, handler.getFriendGamePlayed(friendId).getAppID());
+        assertEquals("", handler.getFriendGamePlayedName(friendId));
+        assertEquals(EPersonaState.Online, handler.getFriendPersonaState(friendId));
+    }
+
+    @Test
+    public void personaStateWithoutStateDoesNotResetCachedGame() {
+        SteamID friendId = new SteamID(76561197960287930L);
+
+        handler.handleMsg(personaStatePacket(friendId, PRESENCE_AND_GAME_FLAGS, EPersonaState.Online.code(), 440));
+        verifyCallback();
+
+        // A reply to ClientRequestFriendData: neither persona_state nor game fields on the wire.
+        handler.handleMsg(personaStatePacket(friendId, PRESENCE_AND_GAME_FLAGS, null));
+        verifyCallback();
+
+        assertEquals(440, handler.getFriendGamePlayed(friendId).getAppID());
+        assertEquals("testgame", handler.getFriendGamePlayedName(friendId));
+        assertEquals(EPersonaState.Online, handler.getFriendPersonaState(friendId));
     }
 
     @Test
