@@ -650,14 +650,13 @@ class SteamFriends : ClientMsgHandler() {
 
     /**
      * Set the nickname of a friend.
-     * The result is returned in a [NicknameCallback].
      *
      * @param friendID the steam id of the friend
      * @param nickname the nickname to set to
-     * @return The Job ID of the request. This can be used to find the appropriate [NicknameCallback].
+     * @return An [AsyncJobSingle] that completes with the [NicknameCallback] for this request.
      */
     @JavaSteamAddition
-    fun setFriendNickname(friendID: SteamID, nickname: String): JobID {
+    fun setFriendNickname(friendID: SteamID, nickname: String): AsyncJobSingle<NicknameCallback> {
         val jobID: JobID = client.getNextJobID()
         val request = ClientMsgProtobuf<CMsgClientSetPlayerNickname.Builder>(
             CMsgClientSetPlayerNickname::class.java,
@@ -671,7 +670,7 @@ class SteamFriends : ClientMsgHandler() {
 
         client.send(request)
 
-        return jobID
+        return AsyncJobSingle(client, jobID)
     }
 
     /**
@@ -863,13 +862,26 @@ class SteamFriends : ClientMsgHandler() {
                     cacheFriend.name = friend.playerName
                 }
 
+                // JavaSteam addition: SteamKit copies the presence and game fields unconditionally.
+                // Replies to ClientRequestFriendData carry profile data only and omit the presence
+                // fields; those must not reset a cached state. persona_state tells the two apart:
+                // a genuine presence update always carries it. In a genuine update a field that is
+                // left out means its default (flags cleared, no longer in a game), so it is copied
+                // like SteamKit does. Without persona_state only the fields that are present are copied.
+                val isPresenceUpdate = friend.hasPersonaState()
+
                 if (EClientPersonaStateFlag.Presence in flags) {
                     cacheFriend.avatarHash = friend.avatarHash.toByteArray()
-                    cacheFriend.personaState = EPersonaState.from(friend.personaState) ?: EPersonaState.Offline
-                    cacheFriend.personaStateFlags = EPersonaStateFlag.from(friend.personaStateFlags)
+
+                    if (isPresenceUpdate) {
+                        cacheFriend.personaState = EPersonaState.from(friend.personaState) ?: EPersonaState.Offline
+                    }
+                    if (isPresenceUpdate || friend.hasPersonaStateFlags()) {
+                        cacheFriend.personaStateFlags = EPersonaStateFlag.from(friend.personaStateFlags)
+                    }
                 }
 
-                if (EClientPersonaStateFlag.GameDataBlob in flags) {
+                if (EClientPersonaStateFlag.GameDataBlob in flags && (isPresenceUpdate || friend.hasGamePlayedAppId())) {
                     cacheFriend.gameName = friend.gameName
                     cacheFriend.gameID = GameID(friend.gameid)
                     cacheFriend.gameAppID = friend.gamePlayedAppId

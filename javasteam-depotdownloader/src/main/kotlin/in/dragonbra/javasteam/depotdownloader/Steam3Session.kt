@@ -19,8 +19,11 @@ import `in`.dragonbra.javasteam.types.PublishedFileID
 import `in`.dragonbra.javasteam.types.UGCHandle
 import `in`.dragonbra.javasteam.util.log.LogManager
 import `in`.dragonbra.javasteam.util.log.Logger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -44,7 +47,10 @@ class Steam3Session(
     debug: Boolean,
 ) : Closeable {
 
-    private var logger: Logger? = null
+    // Errors are always logged. Everything else goes through [logger], which is only set with debug.
+    private val log: Logger = LogManager.getLogger(Steam3Session::class.java)
+
+    private val logger: Logger? = if (debug) log else null
 
     private var isAborted: Boolean = false // Stubbed, no way to set true/false yet.
 
@@ -67,10 +73,6 @@ class Steam3Session(
     internal data class Optional<T>(val value: T?)
 
     init {
-        if (debug) {
-            logger = LogManager.getLogger(Steam3Session::class.java)
-        }
-
         unifiedMessages = requireNotNull(steamClient.getHandler<SteamUnifiedMessages>())
         steamApps = requireNotNull(steamClient.getHandler<SteamApps>())
         steamCloud = requireNotNull(steamClient.getHandler<SteamCloud>())
@@ -101,8 +103,6 @@ class Steam3Session(
         packageTokens.clear()
         appInfo.clear()
         packageInfo.clear()
-
-        logger = null
     }
 
     suspend fun requestAppInfo(appId: Int, bForce: Boolean = false) {
@@ -114,7 +114,7 @@ class Steam3Session(
         val appTokens = steamApps!!.picsGetAccessTokens(appId).await()
 
         if (appTokens.appTokensDenied.contains(appId)) {
-            logger?.error("Insufficient privileges to get access token for app $appId")
+            log.error("Insufficient privileges to get access token for app $appId")
         }
 
         appTokens.appTokens.forEach { tokenDict ->
@@ -198,7 +198,8 @@ class Steam3Session(
 
             return resultInfo.grantedApps.contains(appId)
         } catch (e: Exception) {
-            logger?.error("Failed to request FreeOnDemand license for app $appId: ${e.message}")
+            currentCoroutineContext().ensureActive()
+            log.error("Failed to request FreeOnDemand license for app $appId: ${e.message}")
             return false
         }
     }
@@ -217,7 +218,7 @@ class Steam3Session(
         )
 
         if (depotKey.result != EResult.OK) {
-            logger?.error("requestDepotKey result was ${depotKey.result}")
+            log.error("requestDepotKey result was ${depotKey.result}")
             return
         }
 
@@ -245,7 +246,7 @@ class Steam3Session(
         ).await().toULong()
 
         if (requestCode == 0UL) {
-            logger?.error("No manifest request code was returned for depot $depotId from app $appId, manifest $manifestId")
+            log.error("No manifest request code was returned for depot $depotId from app $appId, manifest $manifestId")
 
             if (steamClient.isDisconnected) {
                 logger?.debug("Suggestion: Try logging in with a username as old manifests may not be available for anonymous accounts.")
@@ -262,33 +263,62 @@ class Steam3Session(
         return@withContext requestCode
     }
 
-    suspend fun requestCDNAuthToken(appId: Int, depotId: Int, server: Server) = withContext(Dispatchers.IO) {
+    /**
+     * Requests a CDN auth token for [server] and publishes it through [cdnAuthTokens].
+     *
+     * @return true if a token is available or another caller's request for it is still pending, so
+     * retrying the download is worthwhile. false if no token could be obtained. A failed request
+     * is removed from [cdnAuthTokens] again, and everyone awaiting it is woken with the error.
+     */
+    suspend fun requestCDNAuthToken(appId: Int, depotId: Int, server: Server): Boolean = withContext(Dispatchers.IO) {
         val cdnKey = depotId to server.host!!
 
         if (cdnAuthTokens.containsKey(cdnKey)) {
             logger?.debug("requestCDNAuthToken already has $cdnKey")
-            return@withContext
+            return@withContext true
+        }
+
+        if (isAborted) {
+            logger?.debug("requestCDNAuthToken is aborting")
+            return@withContext false
         }
 
         val completion = CompletableDeferred<CDNAuthToken>()
 
-        if (isAborted || cdnAuthTokens.putIfAbsent(cdnKey, completion) != null) {
-            logger?.debug("requestCDNAuthToken is aborting or unable to map $cdnKey")
-            return@withContext
+        if (cdnAuthTokens.putIfAbsent(cdnKey, completion) != null) {
+            logger?.debug("requestCDNAuthToken already has $cdnKey")
+            return@withContext true
         }
 
         logger?.debug("Requesting CDN auth token for ${server.host}")
 
-        val cdnAuth = steamContent!!.getCDNAuthToken(appId, depotId, server.host!!, this).await()
+        // From here on the deferred must always be completed: downloads await it without a timeout.
+        val cdnAuth = try {
+            steamContent!!.getCDNAuthToken(appId, depotId, server.host!!, this).await()
+        } catch (e: Exception) {
+            cdnAuthTokens.remove(cdnKey, completion)
+            completion.completeExceptionally(IllegalStateException("CDN auth token request for ${server.host} failed", e))
+
+            // A real cancellation stops here; a timeout reported as one is a failed request.
+            if (e is CancellationException) ensureActive()
+
+            log.error("requestCDNAuthToken failed: ${e.message}")
+            return@withContext false
+        }
 
         logger?.debug("Got CDN auth token for ${server.host} result: ${cdnAuth.result} (expires ${cdnAuth.expiration})")
 
         if (cdnAuth.result != EResult.OK) {
-            logger?.error("requestCDNAuthToken result was ${cdnAuth.result}")
-            return@withContext
+            log.error("requestCDNAuthToken result was ${cdnAuth.result}")
+            cdnAuthTokens.remove(cdnKey, completion)
+            completion.completeExceptionally(
+                IllegalStateException("CDN auth token request for ${server.host} was refused: ${cdnAuth.result}")
+            )
+            return@withContext false
         }
 
         completion.complete(cdnAuth)
+        return@withContext true
     }
 
     suspend fun checkAppBetaPassword(appId: Int, password: String) {
@@ -349,7 +379,7 @@ class Steam3Session(
         if (callback.result == EResult.OK) {
             return callback
         } else if (callback.result == EResult.FileNotFound) {
-            logger?.error("getUGCDetails got FileNotFound for ${ugcHandle.value}")
+            log.error("getUGCDetails got FileNotFound for ${ugcHandle.value}")
             return null
         }
 
